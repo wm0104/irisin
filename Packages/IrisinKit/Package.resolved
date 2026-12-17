@@ -5,8 +5,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/owngoal-dev/icli.git",
       "state" : {
-        "revision" : "bd25a1d08ce951e10ac4ee572f432550525bd353",
-        "version" : "1.0.0"
+        "revision" : "62a07b896db2e4b88f28e627f15f22f9f7d86deb",
+        "version" : "1.1.0"
       }
     },
     {
@@ -14,8 +14,8 @@
       "kind" : "remoteSourceControl",
       "location" : "https://github.com/Lakr233/libarchive.xcframework.git",
       "state" : {
-        "revision" : "554c59260965ac6afac43cfa6e813ea73917ac9d",
-        "version" : "1.0.1"
+        "revision" : "8ad2cac40f705d2b8b03311c3c3714b0a50d15ce",
+        "version" : "1.0.2"
       }
     },
     {

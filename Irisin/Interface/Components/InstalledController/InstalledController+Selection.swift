@@ -76,10 +76,14 @@ extension InstalledController {
     func removeSelected() {
         let (request, leftOut) = PackageMenu.removal(ofInstalled: selectedPackages)
         let shortcut: QueueConfirmation.Shortcut?
-        if leftOut.isEmpty, case let .actions(actions) = request,
-           actions.count == 1, case let .remove(identity) = actions[0]
+        if leftOut.isEmpty, case let .actions(actions) = request, !actions.isEmpty,
+           actions.allSatisfy({ if case .remove = $0 { return true }; return false })
         {
-            shortcut = .remove(identity)
+            if actions.count == 1, case let .remove(identity) = actions[0] {
+                shortcut = .remove(identity)
+            } else {
+                shortcut = .batchRemove
+            }
         } else {
             shortcut = nil
         }

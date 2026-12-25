@@ -559,12 +559,7 @@ class InstalledController: UICollectionViewController {
     /// The update button, or the tick that says there is nothing to update.
     /// One item for the page's life: the bar is told what changed, never
     /// handed a new item to animate in.
-    private lazy var statusItem = UIBarButtonItem(
-        image: nil,
-        style: .plain,
-        target: self,
-        action: nil
-    )
+    private lazy var statusItem = UIBarButtonItem()
 
     /// The items this page put on the bar, either side.
     private var ownBarItems: [UIBarButtonItem] = []
@@ -596,20 +591,32 @@ class InstalledController: UICollectionViewController {
     func setupBarItems(animated: Bool = false) {
         // the bar is the selection's while the list is edited
         guard !isEditing else { return }
-        // one name in both states; the tick is the item saying there is
-        // nothing to update, which is a value and not another button
-        statusItem.accessibilityLabel = String(localized: "Updates")
         if updateFound {
-            statusItem.image = .fluent(.arrowUpCircle24Filled)
-            statusItem.action = #selector(sendUpdate)
+            statusItem.primaryAction = UIAction(title: "", image: .fluent(.arrowUpCircle24Filled)) { [weak self] _ in
+                self?.sendUpdate()
+            }
+            statusItem.menu = UIMenu(children: [
+                UIAction(
+                    title: String(localized: "Update All"),
+                    image: UIImage(systemName: "arrow.up.circle")
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    Task { await QueueChangeController.show(.updateAll, from: self) }
+                },
+            ])
             statusItem.tintColor = nil
             statusItem.accessibilityValue = nil
         } else {
-            statusItem.image = .fluent(.checkmarkCircle24Filled)
-            statusItem.action = #selector(showAllUpdateToDate)
+            statusItem.primaryAction = UIAction(title: "", image: .fluent(.checkmarkCircle24Filled)) { [weak self] _ in
+                self?.showAllUpdateToDate()
+            }
+            statusItem.menu = nil
             statusItem.tintColor = .upToDate
             statusItem.accessibilityValue = String(localized: "All packages are up to date")
         }
+        // one name in both states; the tick is the item saying there is
+        // nothing to update, which is a value and not another button
+        statusItem.accessibilityLabel = String(localized: "Updates")
         if placesBarItemsLeading {
             placeBarItems(leading: [statusItem, moreItem], trailing: [], animated: animated)
         } else {

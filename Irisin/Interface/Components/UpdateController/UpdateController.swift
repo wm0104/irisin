@@ -241,6 +241,16 @@ class UpdateController: UIViewController, UITableViewDelegate {
     }
 
     func tableView(
+        _ tableView: UITableView,
+        trailingSwipeActionsConfigurationForRowAt indexPath: IndexPath
+    ) -> UISwipeActionsConfiguration? {
+        guard let row = diffableDataSource.itemIdentifier(for: indexPath) else { return nil }
+        return PackageMenu.swipeConfiguration(for: row.candidate, from: self) { [weak tableView] in
+            tableView?.cellForRow(at: indexPath).map { PopoverAnchor($0) }
+        }
+    }
+
+    func tableView(
         _: UITableView,
         willPerformPreviewActionForMenuWith _: UIContextMenuConfiguration,
         animator: UIContextMenuInteractionCommitAnimating

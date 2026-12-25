@@ -111,7 +111,7 @@ enum PackageMenu {
     /// The menu's inline sections, in order: the transaction, then another
     /// version.
     static let menuSections: [[Action]] = [
-        [.dequeue, .replace, .directInstall, .install, .update, .downgrade, .remove],
+        [.dequeue, .replace, .directInstall, .install, .update, .reinstall, .downgrade, .remove],
         [.versionControl],
     ]
 
@@ -141,7 +141,7 @@ enum PackageMenu {
 
     /// What goes under Advanced, a submenu at the end.
     static let advancedSection: [Action] = [
-        .reinstall, .blockUpdate, .unblockUpdate, .download, .viewMeta, .revealFiles,
+        .blockUpdate, .unblockUpdate, .download, .viewMeta, .revealFiles,
     ]
 
     /// The actions that take the package down: red.

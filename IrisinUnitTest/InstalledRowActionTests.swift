@@ -241,7 +241,7 @@ extension InstalledRowActionTests {
     }
 
     @Test(arguments: ["single", "batch", "withdraw", "leftOut"])
-    func actualSelectionOnlySuppliesShortcutForOneRemoval(mode: String) async throws {
+    func actualSelectionSuppliesShortcutForPlainSingleAndBatchRemovals(mode: String) async throws {
         try await QueueFixtureGate.withLock {
             let other = Package(identity: "test.selection.other", payload: ["1.0": [
                 "architecture": "all", "status": "install ok installed",
@@ -279,6 +279,8 @@ extension InstalledRowActionTests {
             if mode == "single" {
                 guard case let .remove(identity) = shortcut else { Issue.record("single removal needs a candidate"); return }
                 #expect(identity == Self.identity)
+            } else if mode == "batch" {
+                guard case .batchRemove = shortcut else { Issue.record("batch removal needs a batchRemove shortcut"); return }
             } else {
                 #expect(shortcut == nil)
             }
@@ -287,6 +289,23 @@ extension InstalledRowActionTests {
             } else {
                 guard case let .actions(actions) = request else { Issue.record("expected removals"); return }
                 #expect(actions.count == (mode == "batch" ? 2 : 1))
+            }
+        }
+    }
+
+    @Test
+    func reinstallLivesInPrimaryMenuAndDowngradeIsBannerQuickAction() async throws {
+        #expect(PackageMenu.menuSections.first?.contains(.reinstall) == true)
+        #expect(!PackageMenu.advancedSection.contains(.reinstall))
+        try await QueueFixtureGate.withLock {
+            try withInstalledRow(offered: "0.9") { _, older in
+                let banner = PackageBannerView(package: older)
+                #expect(banner.obtainQuickAction()?.descriptor == .downgrade)
+                #expect(banner.grabButtonString() == PackageMenu.Action.downgrade.describe())
+            }
+            try withInstalledRow(offered: "1.0") { _, same in
+                let banner = PackageBannerView(package: same)
+                #expect(banner.obtainQuickAction() == nil)
             }
         }
     }

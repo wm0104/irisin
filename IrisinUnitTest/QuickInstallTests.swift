@@ -28,37 +28,69 @@ struct QuickInstallTests {
         #expect(!offers(requiredBy: ["library": ["base"], "base": ["library"]]))
     }
 
-    @Test func onlyAnIsolatedRemovalWithNoCleanupChoiceOffersTheShortcut() {
+    @Test func removalsWithRequestedPackagesAndOptionalCleanupOfferTheShortcut() throws {
         func offers(
-            installed: Bool = false, removed: [String] = ["target"], cleanup: Bool = false,
+            requested: Set<String> = ["target"], installed: Bool = false,
+            removed: Set<String> = ["target"], cleanup: Set<String> = [],
             empty: Bool = true, safe: Bool = true
         ) -> Bool {
             QueueConfirmation.offersRemoval(
-                requested: "target", queueIsEmpty: empty, isPlainRemoval: safe,
-                installsPackages: installed, removals: removed, offersCleanup: cleanup
+                requested: requested, queueIsEmpty: empty, isPlainRemoval: safe,
+                installsPackages: installed, removals: removed, cleanup: cleanup
             )
         }
         #expect(offers())
+        #expect(offers(removed: ["target", "unused"], cleanup: ["unused"]))
+        #expect(offers(requested: ["first", "second"], removed: ["first", "second"]))
+        #expect(offers(requested: ["first", "second"], removed: ["first", "second", "unused"], cleanup: ["unused"]))
+        #expect(!offers(requested: []))
         #expect(!offers(installed: true))
         #expect(!offers(removed: ["target", "dependent"]))
         #expect(!offers(removed: ["other"]))
-        #expect(!offers(cleanup: true))
         #expect(!offers(empty: false))
         #expect(!offers(safe: false))
+
+        let first = Package(identity: "first", payload: ["1": ["status": "install ok installed"]])
+        let second = Package(identity: "second", payload: ["1": ["status": "install ok installed"]])
+        let unused = Package(identity: "unused", payload: ["1": ["status": "install ok installed"]])
+        let firstWithDep = Package(identity: "first", payload: ["1": ["status": "install ok installed", "depends": "unused"]])
+        let snapshot = ResolutionSnapshot(
+            packages: [], installed: [firstWithDep, second, unused],
+            architecture: "iphoneos-arm64e", autoInstalled: ["unused"]
+        )
+        let keepUnused = try PackageResolver.resolve(
+            request: .init(actions: [.remove("first")]), snapshot: snapshot
+        )
+        #expect(!keepUnused.unneeded.isEmpty)
+        #expect(QueueChangeController.isPlainRemoval(keepUnused, actions: [.remove("first")], cleanup: []))
+
+        let cleanUnused = try PackageResolver.resolve(
+            request: .init(actions: [.remove("first")], autoremove: ["unused"]), snapshot: snapshot
+        )
+        #expect(QueueChangeController.isPlainRemoval(cleanUnused, actions: [.remove("first")], cleanup: ["unused"]))
+        #expect(!QueueChangeController.isPlainRemoval(cleanUnused, actions: [.remove("first")], cleanup: []))
+
+        let batch = try PackageResolver.resolve(
+            request: .init(actions: [.remove("first"), .remove("second")]),
+            snapshot: ResolutionSnapshot(packages: [], installed: [first, second], architecture: "iphoneos-arm64e")
+        )
+        #expect(QueueChangeController.isPlainRemoval(batch, actions: [.remove("first"), .remove("second")], cleanup: []))
     }
 
-    @Test func onlyAnIsolatedVersionChangeFromItsKnownInstallOriginOffersTheShortcut() throws {
+    @Test func versionChangesWithDependenciesOrUnknownOriginOfferTheShortcut() throws {
         let source = try #require(URL(string: "https://source.example/"))
         let otherSource = try #require(URL(string: "https://other.example/"))
         func offers(
             _ change: QueueConfirmation.VersionChange, version: String, installedVersion: String? = "1.6.34",
-            hasOrigin: Bool = true, sameSource: Bool = true, empty: Bool = true,
-            plain: Bool = true, installs: [String] = ["target"]
+            origin: URL? = nil, useSourceAsOrigin: Bool = true, sameSource: Bool = true, empty: Bool = true,
+            plain: Bool = true, installs: Set<String> = ["target"], requiredBy: [String: [String]] = [:]
         ) -> Bool {
-            QueueConfirmation.offersVersionChange(
-                change, requested: "target", queueIsEmpty: empty, isPlainChange: plain, installs: installs,
+            let resolvedOrigin = useSourceAsOrigin ? source : origin
+            return QueueConfirmation.offersVersionChange(
+                change, requested: "target", queueIsEmpty: empty, isPlainChange: plain,
+                installs: installs, requiredBy: requiredBy,
                 installedVersion: installedVersion, targetVersion: version,
-                origin: hasOrigin ? source : nil, targetRepository: sameSource ? source : otherSource
+                origin: resolvedOrigin, targetRepository: sameSource ? source : otherSource
             )
         }
         #expect(!offers(.update, version: "1.6.33"))
@@ -68,14 +100,24 @@ struct QuickInstallTests {
         ]
         for (change, target) in changes {
             #expect(offers(change, version: target))
+            #expect(offers(change, version: target, origin: nil, useSourceAsOrigin: false))
+            #expect(offers(change, version: target, installs: ["target", "dependency"], requiredBy: ["dependency": ["target"]]))
             #expect(!offers(change, version: target, installedVersion: nil))
             #expect(!offers(change, version: change == .reinstall ? "1.6.35" : "1.6.34"))
-            #expect(!offers(change, version: target, hasOrigin: false))
             #expect(!offers(change, version: target, sameSource: false))
             #expect(!offers(change, version: target, empty: false))
             #expect(!offers(change, version: target, plain: false))
             #expect(!offers(change, version: target, installs: ["target", "dependency"]))
         }
+
+        let dep = Package(identity: "dependency", payload: ["1": ["filename": "dep.deb"]], repoRef: source)
+        let updated = Package(identity: "target", payload: ["2": ["filename": "target.deb", "depends": "dependency"]], repoRef: source)
+        let installed = Package(identity: "target", payload: ["1": ["status": "install ok installed"]])
+        let withDep = try PackageResolver.resolve(
+            request: .init(actions: [.install(updated)]),
+            snapshot: .init(packages: [updated, dep], installed: [installed], architecture: "iphoneos-arm64e", origins: ["target": source])
+        )
+        #expect(QueueChangeController.isPlainVersionChange(.update, requested: updated, in: withDep))
     }
 
     @Test func anExplicitLocalArchiveCanReinstallTheSameDebianVersionWithoutAnOrigin() {
@@ -91,10 +133,13 @@ struct QuickInstallTests {
         #expect(!offers("4.0.3", plain: false))
     }
 
-    @Test func batchShortcutOnlyCoversTheRequestedSameSourceUpgrades() throws {
+    @Test func batchShortcutCoversRequestedUpgradesDependenciesAndExplicitMigrations() throws {
         let source = try #require(URL(string: "https://source.example/"))
-        let first = Package(identity: "first", payload: ["2": ["filename": "first.deb"]], repoRef: source)
+        let otherSource = try #require(URL(string: "https://other.example/"))
+        let dep = Package(identity: "helper", payload: ["1": ["filename": "helper.deb"]], repoRef: source)
+        let first = Package(identity: "first", payload: ["2": ["filename": "first.deb", "depends": "helper"]], repoRef: source)
         let second = Package(identity: "second", payload: ["2": ["filename": "second.deb"]], repoRef: source)
+        let secondFromOther = Package(identity: "second", payload: ["1": ["filename": "second-old.deb"]], repoRef: otherSource)
         let installed = [first, second].map {
             Package(identity: $0.identity, payload: ["1": ["status": "install ok installed"]])
         }
@@ -102,14 +147,22 @@ struct QuickInstallTests {
         func solve(origins: [String: URL]) throws -> ResolutionPlan {
             try PackageResolver.resolve(
                 request: .init(actions: actions),
-                snapshot: .init(packages: [first, second], installed: installed, architecture: "iphoneos-arm64e", origins: origins)
+                snapshot: .init(
+                    packages: [first, second, secondFromOther, dep],
+                    installed: installed,
+                    architecture: "iphoneos-arm64e",
+                    origins: origins
+                )
             )
         }
         let ordinary = try solve(origins: [first.identity: source, second.identity: source])
         let unknownOrigin = try solve(origins: [first.identity: source])
+        let crossRepo = try solve(origins: [first.identity: source, second.identity: otherSource])
         #expect(QueueChangeController.isPlainBatchUpdate(ordinary, actions: actions))
         #expect(!QueueChangeController.isPlainBatchUpdate(ordinary, actions: [.install(first)]))
-        #expect(!QueueChangeController.isPlainBatchUpdate(unknownOrigin, actions: actions))
+        #expect(QueueChangeController.isPlainBatchUpdate(unknownOrigin, actions: actions))
+        #expect(!QueueChangeController.isPlainBatchUpdate(crossRepo, actions: actions))
+        #expect(QueueChangeController.isPlainBatchUpdate(crossRepo, actions: actions, allowedMoves: [second.identity]))
         let differentArchive = Package(identity: first.identity, payload: ["2": ["filename": "different.deb"]], repoRef: source)
         #expect(!QueueChangeController.isPlainBatchUpdate(ordinary, actions: [.install(differentArchive), .install(second)]))
     }

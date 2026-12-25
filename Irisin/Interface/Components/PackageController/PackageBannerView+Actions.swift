@@ -69,8 +69,8 @@ extension PackageBannerView {
     }
 
     /// What a tap does: the first eligible action for a file or a package
-    /// that is not installed, Update for one that is and has a newer
-    /// version, Replace for a different queued package record. nil
+    /// that is not installed, Update or Downgrade for one that is and shows a
+    /// different version, Replace for a different queued package record. nil
     /// when the tap opens the menu instead, or the queue for a package
     /// queued as it is (`opensQueue`).
     func obtainQuickAction() -> PackageMenu.Item? {
@@ -81,6 +81,6 @@ extension PackageBannerView {
         guard package.localFileURL == nil,
               PackageCenter.default.obtainPackageInstallationInfo(with: package.identity) != nil
         else { return actions.first }
-        return actions.first { $0.descriptor == .update }
+        return actions.first { $0.descriptor == .update || $0.descriptor == .downgrade }
     }
 }

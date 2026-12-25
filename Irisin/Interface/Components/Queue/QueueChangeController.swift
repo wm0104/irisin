@@ -214,7 +214,7 @@ final class QueueChangeController: UIViewController, UITableViewDelegate {
         return installed.identity
     }
 
-    private static func isProtected(_ package: Package) -> Bool {
+    static func isProtected(_ package: Package) -> Bool {
         let fields = package.latestMetadata ?? [:]
         return fields["essential"] == "yes" || fields["protected"] == "yes"
             || ["apt", "dpkg", "essential", "firmware", "bash", "coreutils",
@@ -356,6 +356,10 @@ final class QueueChangeController: UIViewController, UITableViewDelegate {
         }
     }
 
+    private static var migrationNotice: String {
+        String(localized: "The packages that change repository are installed from the new one, and their updates come from there afterwards.")
+    }
+
     /// Update All's answer as a proposal, and the migration it offers:
     /// the update as it is, or for `.migrate` the update with the moves,
     /// which a migration no longer needed leaves as it is.
@@ -372,7 +376,7 @@ final class QueueChangeController: UIViewController, UITableViewDelegate {
         var notices = update.notices + update.diagnostics
         if case .migrate = request, let migration = update.migration {
             actions = migration.actions
-            notices.append(String(localized: "The packages that change repository are installed from the new one, and their updates come from there afterwards."))
+            notices.append(migrationNotice)
         }
         let proposal = await PackageQueue.shared.propose(actions, cleanup: cleanup, keepingQueued: true, notices: notices)
         return (proposal, update.migration)
@@ -396,50 +400,42 @@ final class QueueChangeController: UIViewController, UITableViewDelegate {
 
     private var shortcutPlan: ResolutionPlan? {
         guard let shortcut, work == nil, failure == nil,
-              let proposal, let plan = proposal.plan, proposal.notices.isEmpty, proposal.cleanup.isEmpty,
+              let proposal, let plan = proposal.plan,
               plan.heldBack.isEmpty, plan.diagnostics.isEmpty, plan.migration == nil,
               migration?.moves.isEmpty != false,
               !plan.recoveryMode, !plan.repairsInstalledSet, QueueInstallChecks.hasDpkg(plan),
               let source, InterfaceHostController.enclosing(source)?.queuePage != nil
         else { return nil }
-        let manager = PackageQueue.shared
-        let empty = manager.plan == nil && manager.actions.isEmpty && manager.cleanup.isEmpty && manager.blocked == nil
-        if case .batchUpdate = shortcut {
-            return empty && Self.isPlainBatchUpdate(plan, actions: proposal.actions) ? plan : nil
+        let allowsNotices = if case .migrate = request {
+            proposal.notices.isEmpty || proposal.notices == [Self.migrationNotice]
+        } else {
+            proposal.notices.isEmpty
         }
-        guard proposal.actions.count == 1, let action = proposal.actions.first else { return nil }
-        switch (shortcut, action) {
-        case let (.install(wanted), .install(requested)) where requested.identity == wanted:
-            let installs = Set(plan.install.map(\.identity))
-            let plain = plan.install.contains(requested) && plan.remove.isEmpty
-                && installs.isDisjoint(with: plan.snapshot.installed.map(\.identity))
-                && plan.install.allSatisfy { $0 == requested || $0.localFileURL == nil }
-                && Self.stagesOnlyTouch(installs, in: plan)
-            return QueueConfirmation.offersInstall(
-                requested: wanted, queueIsEmpty: empty, isPlainInstall: plain,
-                installs: installs, requiredBy: plan.requiredBy
-            ) ? plan : nil
-        case let (.versionChange(change, wanted), .install(requested)) where requested.identity == wanted:
-            guard let installed = plan.snapshot.installed.first(where: { $0.identity == wanted }),
-                  let target = plan.install.first, target == requested
+        guard allowsNotices else { return nil }
+        let manager = PackageQueue.shared
+        guard manager.plan == nil, manager.actions.isEmpty, manager.cleanup.isEmpty, manager.blocked == nil
+        else { return nil }
+        switch shortcut {
+        case .batchUpdate:
+            guard proposal.cleanup.isEmpty else { return nil }
+            let allowedMoves: Set<String> = if case .migrate = request { Set(moves.keys) } else { [] }
+            return Self.isPlainBatchUpdate(plan, actions: proposal.actions, allowedMoves: allowedMoves) ? plan : nil
+        case .batchRemove:
+            return Self.isPlainRemoval(plan, actions: proposal.actions, cleanup: proposal.cleanup) ? plan : nil
+        case let .remove(wanted):
+            guard proposal.actions.count == 1, case let .remove(requested) = proposal.actions[0], requested == wanted
             else { return nil }
-            let plain = Self.canReplaceInstalledPackage(installed, with: target) && plan.remove.isEmpty
-                && plan.stages == [.unpack([wanted]), .configure([wanted])]
-            return QueueConfirmation.offersVersionChange(
-                change, requested: wanted, queueIsEmpty: empty, isPlainChange: plain, installs: plan.install.map(\.identity),
-                installedVersion: installed.latestVersion, targetVersion: target.latestVersion,
-                origin: plan.snapshot.origins[wanted], targetRepository: target.repoRef, localArchive: target.localFileURL != nil
-            ) ? plan : nil
-        case let (.remove(wanted), .remove(requested)) where requested == wanted:
-            let plain = !wanted.hasPrefix(InstallerJob.selfIdentityPrefix)
-                && !plan.remove.contains(where: Self.isProtected) && plan.stages == [.remove([wanted])]
-            return QueueConfirmation.offersRemoval(
-                requested: wanted, queueIsEmpty: empty, isPlainRemoval: plain,
-                installsPackages: !plan.install.isEmpty, removals: plan.remove.map(\.identity),
-                offersCleanup: !plan.unneeded.isEmpty
-            ) ? plan : nil
-        default:
-            return nil
+            return Self.isPlainRemoval(plan, actions: proposal.actions, cleanup: proposal.cleanup) ? plan : nil
+        case let .install(wanted):
+            guard proposal.cleanup.isEmpty, proposal.actions.count == 1,
+                  case let .install(requested) = proposal.actions[0], requested.identity == wanted
+            else { return nil }
+            return Self.isPlainFreshInstall(requested: requested, in: plan) ? plan : nil
+        case let .versionChange(change, wanted):
+            guard proposal.cleanup.isEmpty, proposal.actions.count == 1,
+                  case let .install(requested) = proposal.actions[0], requested.identity == wanted
+            else { return nil }
+            return Self.isPlainVersionChange(change, requested: requested, in: plan) ? plan : nil
         }
     }
 
@@ -452,35 +448,158 @@ final class QueueChangeController: UIViewController, UITableViewDelegate {
     }
 
     private static func stagesOnlyTouch(_ installs: Set<String>, in plan: ResolutionPlan) -> Bool {
-        plan.stages.allSatisfy { stage in
+        !plan.stages.isEmpty && plan.stages.allSatisfy { stage in
             if case .remove = stage { return false }
             return Set(stage.identities).isSubset(of: installs)
         }
     }
 
-    static func isPlainBatchUpdate(_ plan: ResolutionPlan, actions: [ResolutionAction]) -> Bool {
-        guard plan.remove.isEmpty,
-              !plan.install.isEmpty, plan.install.count == actions.count,
-              Set(plan.install.map(\.identity)).count == actions.count
+    private static func stagesOnlyRemove(_ removals: Set<String>, in plan: ResolutionPlan) -> Bool {
+        !plan.stages.isEmpty && plan.stages.allSatisfy { stage in
+            guard case let .remove(identities) = stage else { return false }
+            return Set(identities).isSubset(of: removals)
+        }
+    }
+
+    private static func isPlainDependency(
+        _ package: Package,
+        in plan: ResolutionPlan,
+        installedByID: [String: Package],
+        allowedMoves: Set<String> = []
+    ) -> Bool {
+        guard package.localFileURL == nil, !package.isCommercial,
+              !package.identity.hasPrefix(InstallerJob.selfIdentityPrefix),
+              !isProtected(package)
         else { return false }
-        let requested = Set(actions.compactMap { action -> Package? in
-            guard case let .install(package) = action else { return nil }
-            return package
-        })
-        let installedByID = Dictionary(plan.snapshot.installed.map { ($0.identity, $0) }, uniquingKeysWith: { first, _ in first })
-        let identities = Set(plan.install.map(\.identity))
-        return requested == Set(plan.install) && stagesOnlyTouch(identities, in: plan)
-            && plan.install.allSatisfy { target in
-                guard let installed = installedByID[target.identity],
-                      let installedVersion = installed.latestVersion, let targetVersion = target.latestVersion,
-                      target.localFileURL == nil, !target.isCommercial,
-                      canReplaceInstalledPackage(installed, with: target)
-                else { return false }
-                return QueueConfirmation.matchesVersionChange(
-                    .update, installedVersion: installedVersion, targetVersion: targetVersion,
-                    origin: plan.snapshot.origins[target.identity], targetRepository: target.repoRef
-                )
+        if let installed = installedByID[package.identity] {
+            guard canReplaceInstalledPackage(installed, with: package),
+                  let repository = package.repoRef
+            else { return false }
+            let origin = plan.snapshot.origins[package.identity]
+            return allowedMoves.contains(package.identity) || origin == nil || origin == repository
+        }
+        return true
+    }
+
+    static func isPlainFreshInstall(requested: Package, in plan: ResolutionPlan) -> Bool {
+        let installs = Set(plan.install.map(\.identity))
+        let plain = plan.install.contains(requested) && plan.remove.isEmpty
+            && installs.isDisjoint(with: plan.snapshot.installed.map(\.identity))
+            && plan.install.allSatisfy { $0 == requested || $0.localFileURL == nil }
+            && stagesOnlyTouch(installs, in: plan)
+        return QueueConfirmation.offersInstall(
+            requested: requested.identity, queueIsEmpty: true, isPlainInstall: plain,
+            installs: installs, requiredBy: plan.requiredBy
+        )
+    }
+
+    static func isPlainVersionChange(
+        _ expected: QueueConfirmation.VersionChange?,
+        requested: Package,
+        in plan: ResolutionPlan
+    ) -> Bool {
+        let wanted = requested.identity
+        let installedByID = Dictionary(
+            plan.snapshot.installed.map { ($0.identity, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        guard plan.remove.isEmpty,
+              plan.install.contains(requested),
+              let installed = installedByID[wanted],
+              let installedVersion = installed.latestVersion,
+              let targetVersion = requested.latestVersion,
+              canReplaceInstalledPackage(installed, with: requested)
+        else { return false }
+        let installs = Set(plan.install.map(\.identity))
+        guard installs.count == plan.install.count,
+              stagesOnlyTouch(installs, in: plan),
+              plan.install.allSatisfy({ $0 == requested || isPlainDependency($0, in: plan, installedByID: installedByID) })
+        else { return false }
+        let change: QueueConfirmation.VersionChange? = if let expected {
+            expected
+        } else {
+            switch Package.compareVersion(targetVersion, b: installedVersion) {
+            case .aIsBiggerThenB: .update
+            case .aIsSmallerThenB: .downgrade
+            case .aIsEqualToB: .reinstall
+            case .invalidParameter: nil
             }
+        }
+        guard let change else { return false }
+        return QueueConfirmation.offersVersionChange(
+            change, requested: wanted, queueIsEmpty: true, isPlainChange: true,
+            installs: installs, requiredBy: plan.requiredBy,
+            installedVersion: installedVersion, targetVersion: targetVersion,
+            origin: plan.snapshot.origins[wanted], targetRepository: requested.repoRef,
+            localArchive: requested.localFileURL != nil
+        )
+    }
+
+    static func isPlainRemoval(
+        _ plan: ResolutionPlan,
+        actions: [ResolutionAction],
+        cleanup: Set<String>
+    ) -> Bool {
+        guard !actions.isEmpty else { return false }
+        var requested = Set<String>()
+        for action in actions {
+            guard case let .remove(identity) = action,
+                  requested.insert(identity).inserted
+            else { return false }
+        }
+        let removals = Set(plan.remove.map(\.identity))
+        let plain = !removals.contains { $0.hasPrefix(InstallerJob.selfIdentityPrefix) }
+            && !plan.remove.contains(where: isProtected)
+            && stagesOnlyRemove(removals, in: plan)
+        return QueueConfirmation.offersRemoval(
+            requested: requested, queueIsEmpty: true, isPlainRemoval: plain,
+            installsPackages: !plan.install.isEmpty, removals: removals, cleanup: cleanup
+        )
+    }
+
+    static func isPlainBatchUpdate(
+        _ plan: ResolutionPlan,
+        actions: [ResolutionAction],
+        allowedMoves: Set<String> = []
+    ) -> Bool {
+        guard plan.remove.isEmpty, !actions.isEmpty, !plan.install.isEmpty else { return false }
+        var requestedPackages: [Package] = []
+        var requestedIDs = Set<String>()
+        for action in actions {
+            guard case let .install(package) = action,
+                  requestedIDs.insert(package.identity).inserted
+            else { return false }
+            requestedPackages.append(package)
+        }
+        let planSet = Set(plan.install)
+        let installs = Set(plan.install.map(\.identity))
+        guard installs.count == plan.install.count,
+              requestedPackages.allSatisfy(planSet.contains),
+              stagesOnlyTouch(installs, in: plan),
+              QueueConfirmation.coveredByDependencies(of: requestedIDs, installs: installs, requiredBy: plan.requiredBy)
+        else { return false }
+        let installedByID = Dictionary(
+            plan.snapshot.installed.map { ($0.identity, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let requestedMatches = requestedPackages.allSatisfy { target in
+            guard let installed = installedByID[target.identity],
+                  let installedVersion = installed.latestVersion,
+                  let targetVersion = target.latestVersion,
+                  target.localFileURL == nil, !target.isCommercial,
+                  canReplaceInstalledPackage(installed, with: target)
+            else { return false }
+            return QueueConfirmation.matchesVersionChange(
+                .update, installedVersion: installedVersion, targetVersion: targetVersion,
+                origin: plan.snapshot.origins[target.identity], targetRepository: target.repoRef,
+                allowRepositoryMove: allowedMoves.contains(target.identity)
+            )
+        }
+        guard requestedMatches else { return false }
+        return plan.install.allSatisfy { package in
+            requestedIDs.contains(package.identity)
+                || isPlainDependency(package, in: plan, installedByID: installedByID, allowedMoves: allowedMoves)
+        }
     }
 
     private func commit(_ confirmation: QueueConfirmation = .queueOnly, opensQueue: Bool = true) {
@@ -685,15 +804,18 @@ final class QueueChangeController: UIViewController, UITableViewDelegate {
             }
             let unchanged = changes.isEmpty && dropped.isEmpty
             let lines = proposal.notices
-            if offersShortcut {
-                snapshot.appendSections([.queueOnly])
-                snapshot.appendItems([.queueOnly], toSection: .queueOnly)
-            } else {
+            let keepingShortcut = work != nil && navigationItem.rightBarButtonItem === shortcutButton
+            let showsShortcut = offersShortcut || keepingShortcut
+            if !lines.isEmpty || (!showsShortcut && unchanged) {
                 let note = Section.note(lines.joined(separator: "\n\n"))
                 snapshot.appendSections([note])
                 if unchanged {
                     snapshot.appendItems([.unchanged], toSection: note)
                 }
+            }
+            if showsShortcut {
+                snapshot.appendSections([.queueOnly])
+                snapshot.appendItems([.queueOnly], toSection: .queueOnly)
             }
         }
         snapshot.reconfigureItems(survivingFrom: dataSource.snapshot())
@@ -712,6 +834,7 @@ final class QueueChangeController: UIViewController, UITableViewDelegate {
         } else {
             shortcutRender = nil
             displayedShortcutPlan = nil
+            shortcutButton.isEnabled = false
             dataSource.apply(snapshot, animatingDifferences: animated)
         }
 
@@ -743,7 +866,8 @@ final class QueueChangeController: UIViewController, UITableViewDelegate {
                 }
             }])
         } else { nil }
-        let button = if offersShortcut {
+        let keepingShortcut = work != nil && proposal != nil && navigationItem.rightBarButtonItem === shortcutButton
+        let button = if offersShortcut || keepingShortcut {
             shortcutButton
         } else if unchanged && proposal != nil && PackageQueue.shared.plan != nil {
             openQueueButton
@@ -886,7 +1010,9 @@ final class QueueChangeController: UIViewController, UITableViewDelegate {
         case let .cleanup(name) where blockers(of: name).isEmpty:
             toggle(name)
         case .migrate:
-            navigationController?.pushViewController(QueueChangeController(request: .migrate), animated: true)
+            let next = QueueChangeController(request: .migrate, shortcut: .batchUpdate)
+            next.source = source
+            navigationController?.pushViewController(next, animated: true)
         case .queueOnly where shortcutPlan != nil:
             commit(opensQueue: false)
         default:

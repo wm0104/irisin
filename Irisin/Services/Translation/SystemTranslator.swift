@@ -140,6 +140,7 @@ nonisolated enum SystemTranslator {
 
     private typealias Block1 = @convention(block) @Sendable (AnyObject?) -> Void
     private typealias Block2 = @convention(block) @Sendable (AnyObject?, AnyObject?) -> Void
+    private typealias Block3 = @convention(block) @Sendable (AnyObject?, AnyObject?, AnyObject?) -> Void
 
     /// One answer from a callback that may come twice, late, or never.
     private static func answer<T: Sendable>(
@@ -239,43 +240,85 @@ nonisolated enum SystemTranslator {
             throw Failure.unavailable
         }
 
+        // Keep `_LTTranslator` (which holds an `NSXPCConnection` on iOS 15/16)
+        // and the request alive until the callback arrives or times out.
+        let retained = LockedState<[NSObject]>(initialState: [])
         let outcome: Result<String, Failure>? = await answer { finish in
-            let handler: Block2 = { first, second in
-                if let error = [first, second].compactMap({ $0 as? NSError }).first {
-                    return finish(.failure(.failed(error.localizedFailureReason ?? error.localizedDescription)))
-                }
-                if let translated = [first, second].compactMap({ ($0 as? NSObject).flatMap(translatedText) }).first {
-                    finish(.success(translated))
-                }
+            let complete: @Sendable (Result<String, Failure>) -> Void = { result in
+                retained.withLock { $0.removeAll() }
+                finish(result)
             }
             request.setValue(NSAttributedString(string: text), forKey: "text")
             request.setValue(onDeviceOnly, forKey: "forcedOfflineTranslation")
-            // iOS 18 added `completionHandler`; before it the answer comes
-            // through `translationHandler`. Whichever speaks first is heard.
-            for key in ["completionHandler", "translationHandler"]
-                where request.responds(to: NSSelectorFromString("set\(key.prefix(1).uppercased())\(key.dropFirst()):"))
-            {
-                request.setValue(unsafeBitCast(handler, to: AnyObject.self), forKey: key)
-            }
-            _ = engine.translator.init().perform(NSSelectorFromString("translate:"), with: request)
+            attachHandlers(to: request, onResult: complete)
+            let translator = engine.translator.init()
+            retained.withLock { $0 = [translator, request] }
+            _ = translator.perform(NSSelectorFromString("translate:"), with: request)
         }
+        retained.withLock { $0.removeAll() }
         guard let outcome else { throw Failure.unavailable }
         return try outcome.get()
     }
 
-    /// `_LTCombinedTranslationResult.translatedText` on a current system,
-    /// `_LTTranslationResult.translations.first.formattedString` before it.
-    private static func translatedText(in result: NSObject) -> String? {
+    /// Connects every completion callback `_LTTextTranslationRequest` uses across
+    /// iOS releases: iOS 17+ added `completionHandler` (2 arguments), whereas
+    /// iOS 15 and 16 deliver `text` translations through `textTranslationHandler`
+    /// (3 arguments: translated attributed string, result, error). Whichever
+    /// speaks first is heard.
+    static func attachHandlers(
+        to request: NSObject,
+        onResult: @escaping @Sendable (Result<String, Failure>) -> Void
+    ) {
+        let twoArguments: Block2 = { first, second in
+            if let outcome = callbackOutcome([first, second]) {
+                onResult(outcome)
+            }
+        }
+        let threeArguments: Block3 = { first, second, third in
+            if let outcome = callbackOutcome([first, second, third]) {
+                onResult(outcome)
+            }
+        }
+        for key in ["completionHandler", "translationHandler"]
+            where request.responds(to: NSSelectorFromString("set\(key.prefix(1).uppercased())\(key.dropFirst()):"))
+        {
+            request.setValue(unsafeBitCast(twoArguments, to: AnyObject.self), forKey: key)
+        }
+        if request.responds(to: NSSelectorFromString("setTextTranslationHandler:")) {
+            request.setValue(unsafeBitCast(threeArguments, to: AnyObject.self), forKey: "textTranslationHandler")
+        }
+    }
+
+    static func callbackOutcome(_ arguments: [AnyObject?]) -> Result<String, Failure>? {
+        if let error = arguments.compactMap({ $0 as? NSError }).first {
+            return .failure(.failed(error.localizedFailureReason ?? error.localizedDescription))
+        }
+        if let translated = arguments.compactMap({ ($0 as? NSObject).flatMap(translatedText) }).first {
+            return .success(translated)
+        }
+        return nil
+    }
+
+    /// `NSAttributedString` from `textTranslationHandler`,
+    /// `_LTCombinedTranslationResult.translatedText` on iOS 17+, or
+    /// `_LTTranslationResult.translations.first.formattedString`.
+    static func translatedText(in result: NSObject) -> String? {
+        if let attributed = result as? NSAttributedString, !attributed.string.isEmpty {
+            return attributed.string
+        }
         if result.responds(to: NSSelectorFromString("translatedText")),
-           let text = result.value(forKey: "translatedText") as? NSAttributedString
+           let text = result.value(forKey: "translatedText") as? NSAttributedString,
+           !text.string.isEmpty
         {
             return text.string
         }
         if result.responds(to: NSSelectorFromString("translations")),
            let candidate = (result.value(forKey: "translations") as? [NSObject])?.first,
-           candidate.responds(to: NSSelectorFromString("formattedString"))
+           candidate.responds(to: NSSelectorFromString("formattedString")),
+           let text = candidate.value(forKey: "formattedString") as? String,
+           !text.isEmpty
         {
-            return candidate.value(forKey: "formattedString") as? String
+            return text
         }
         return nil
     }

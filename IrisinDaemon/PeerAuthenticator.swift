@@ -76,10 +76,7 @@ struct PeerAuthenticator {
             log.warning("peer rejected: pid \(pid) has no executable path")
             return nil
         }
-        if clientPaths.contains(clientPath), isTrustedExecutable(clientPath) {
-            return Peer(pid: pid, executable: clientPath)
-        }
-        if containerMirror.verify(clientPath: clientPath) {
+        if isOwnApplication(clientPath) {
             return Peer(pid: pid, executable: clientPath)
         }
         switch admission.admit(clientPath) {
@@ -98,7 +95,10 @@ struct PeerAuthenticator {
     }
 
     func isOwnApplication(_ executable: String) -> Bool {
-        clientPaths.contains(executable) && isTrustedExecutable(executable)
+        if clientPaths.contains(executable), isTrustedExecutable(executable) {
+            return true
+        }
+        return containerMirror.verify(clientPath: executable)
     }
 
     private func hasRequiredEntitlements(token: inout audit_token_t) -> Bool {
